@@ -1176,6 +1176,25 @@ class TestUtdatertHM(unittest.TestCase):
         self.assertEqual(self.state(), {"state": "OFF"})
         self.assertEqual(self.bro.USB_STATS["gammel_hm"], 2)
 
+    def test_gammel_av_etter_paa_via_pinnen_ignoreres(self):
+        """Motsatt retning: HM tror lyset er av, pinnen slår det på (45 %).
+        Avlesningen hvert 5. min melder fortsatt 0 % -- HA skal vise ON."""
+        self.poll(0)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.send_via_stick(45)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 45})
+        self.assertTrue(self.bro.LAST_USB[self.smux]["firm"])
+        for _ in range(3):                            # flere avlesninger, langt senere
+            self.age(301)
+            self.poll(0)
+            self.assertEqual(self.state(), {"state": "ON", "brightness": 45})
+        self.listener(0)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 45})
+        self.listener(45)                             # HM får vite nivået: enig
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        self.poll(0)                                  # nå er av en ekte endring
+        self.assertEqual(self.state(), {"state": "OFF"})
+
     def test_gammel_verdi_fra_lytte_forbindelsen_ignoreres(self):
         self.start_at_100_then_stick_off()
         self.listener(100)                            # innenfor 10 s: som før

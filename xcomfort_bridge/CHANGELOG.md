@@ -7,8 +7,9 @@ From 3.0.0 the changelog is written in English. Older entries are in Norwegian.
 ### Fixed
 - **Lights controlled through the USB stick could later show the wrong state in Home Assistant.** The Home Manager
   does not know about commands sent through the stick, so it kept reporting the old level. After 10 seconds the
-  app trusted it again, and the full poll every 5 minutes then showed e.g. a light as on while it was off. Motion
-  automations that check whether the light is already on then did nothing. Now a level the dimmers have
+  app trusted it again, and the full poll every 5 minutes then showed a light as on while it was off, or off
+  while it was on. This affected every light controlled through the stick. Motion automations that check
+  whether the light is already on (or off) then did nothing. Now a level the dimmers have
   acknowledged stays in Home Assistant until something else actually changes the light:
   - the stick hears radio to the dimmer from another sender (wall switch, scene or the Home Manager), or
   - the Home Manager reports a new level that is neither what it had before nor what the stick sent, or
