@@ -130,6 +130,7 @@ def load_bridge(fake, **options):
     bro.IDMAP.path = os.path.join(tmp, "id_map.json")
     bro.IDMAP.current = {}
     bro.USB_MAP_FILE = os.path.join(tmp, "usb_kart.json")
+    bro.USB_HOLD_FILE = os.path.join(tmp, "usb_hold.json")
     bro.USB_MAP = {}
     bro.STICK = None
     bro.MARKISER_CTRL = bro.MarkiseController()
@@ -1512,18 +1513,68 @@ class TestUtdatertHM(unittest.TestCase):
         self.bro._check_usb_acks([(self.smux, 0, [2000001, 2000002], self.bro.LAST_CMD_AT[self.smux])], t0)
         self.assertTrue(self.bro.LAST_USB[self.smux]["firm"])
 
-    def test_omstart_foerste_avlesning_publiseres(self):
-        self.start_at_100_then_stick_off()
+    def _restart(self, **options):
+        """Broen startes på nytt (oppdatering, omstart av HA eller maskinen)."""
+        hold_file = self.bro.USB_HOLD_FILE
+        usb_map = dict(self.bro.USB_MAP)
         self.stick.stopping = True
-        # Broen startes på nytt: alt i minnet er borte, Home Manager er eneste kilde
-        self.bro, self.xc = load_bridge(self.fake)
+        self.bro, self.xc = load_bridge(self.fake, **options)
+        self.bro.USB_HOLD_FILE = hold_file
         self.xc.save_cache({str(self.smux): {"name": "D_A", "val_id": 110, "set_id": 210}})
+        self.bro.USB_MAP = usb_map
         self.client = FakeClient()
         self.bro.MQTT_STATE["client"] = self.client
         self.bro.rebuild_registry()
+        return self.bro.load_usb_holds()
+
+    def test_omstart_uten_lagret_nivaa_publiserer_foerste_avlesning(self):
+        self.poll()                                   # ingen kommando via pinnen
+        self.assertEqual(self._restart(), 0)
         self.poll(100)
         self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
 
+    def test_omstart_husker_nivaa_fra_pinnen(self):
+        """Feil sett i drift: pinnen slo av garderobelyset, appen ble oppdatert,
+        og første avlesning etter omstart viste Home Managers gamle «på». Da
+        trodde bevegelsesautomasjonen at lyset allerede var på."""
+        self.start_at_100_then_stick_off()
+        self.assertEqual(self._restart(), 1)
+        self.age(115)                                 # omstarten tok sin tid
+        self.bro.publish_usb_holds(self.client)       # ved tilkobling til MQTT
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.poll(100)                                # Home Managers gamle verdi
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.assertEqual(self.bro.USB_STATS["gammel_hm"], 1)
+        self.poll(40)                                 # ekte endring fra en annen kilde
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 40})
+        self.assertEqual(self._restart(), 0)          # opphevet beskyttelse er også lagret
+
+    def test_omstart_husker_ikke_ukvitterte_nivaaer(self):
+        self.bro.OPTS["light_control"] = "usb_stick"
+        self.tr.ack = False
+        self.poll()
+        self.send_via_stick(0)
+        self.assertEqual(self._restart(light_control="usb_stick"), 0)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+    def test_omstart_i_modusen_home_manager_bruker_ikke_lagrede_nivaaer(self):
+        self.start_at_100_then_stick_off()
+        self.assertEqual(self._restart(light_control="home_manager"), 0)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+    def test_omstart_etter_kommando_via_home_manager_husker_ingenting(self):
+        self.start_at_100_then_stick_off()
+        self.bro._finish_batch(self.client, [(self.smux, 30, 210)], [], [], time.time(), "via a separate connection")
+        self.assertEqual(self._restart(), 0)
+
+    def test_skadet_lagringsfil_ignoreres(self):
+        with open(self.bro.USB_HOLD_FILE, "w", encoding="utf-8") as f:
+            f.write("{ikke json")
+        self.assertEqual(self._restart(), 0)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
 
 class TestUsbSkala(unittest.TestCase):
     def test_prosent_til_radio(self):

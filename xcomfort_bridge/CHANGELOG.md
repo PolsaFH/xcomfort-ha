@@ -2,6 +2,17 @@
 
 From 3.0.0 the changelog is written in English. Older entries are in Norwegian.
 
+## 3.1.5 (2026-11-28)
+
+### Fixed
+- **After a restart, lights controlled through the USB stick could show the wrong state again.** 3.1.4 kept the
+  level the stick sent only in memory. After a restart (updating the app, restarting Home Assistant or the
+  machine), the first reading came from the Home Manager, which still had the old level. A light the stick had
+  switched off could then show as on, so a motion automation did nothing. Acknowledged levels are now saved in
+  `/data/usb_hold.json` and restored at startup, with the same rules as before: a wall switch, a scene, the Home
+  Manager reporting a new level or a command through the Home Manager still releases them. Nothing is saved in
+  the Home Manager-only mode, or for commands the dimmers did not acknowledge.
+
 ## 3.1.4 (2026-11-28)
 
 ### Fixed
