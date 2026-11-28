@@ -30,6 +30,7 @@ import collections
 import datetime as _dt
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -986,6 +987,8 @@ def start_hold_saver():
 
 
 def _write_usb_holds():
+    if light_mode() == "home_manager":
+        return      # alt går via Home Manager; ingenting å huske
     with _hold_save_lock:
         with _hold_lock:
             data = _holds_to_save()
@@ -1026,10 +1029,12 @@ def load_usb_holds():
                 continue
             try:
                 smux, pct = int(key), max(0, min(100, int(v["pct"])))
-                hm = None if v.get("hm") is None else int(v["hm"])
+                hm = None if v.get("hm") is None else max(0, min(100, int(v["hm"])))
                 t = float(v.get("t", 0))
-            except (TypeError, ValueError, KeyError, AttributeError):
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
                 continue
+            if not math.isfinite(t) or t > time.time():
+                t = 0.0     # ugyldig eller framtidig tid: ingen overgangsperiode
             if smux not in USB_MAP or smux in LAST_USB:
                 continue
             LAST_USB[smux] = {"pct": pct, "t": t, "hm": hm, "firm": True, "sending": False, "radio": {}}

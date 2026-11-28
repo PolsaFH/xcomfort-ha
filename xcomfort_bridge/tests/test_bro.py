@@ -1571,10 +1571,19 @@ class TestUtdatertHM(unittest.TestCase):
 
     def test_lagringsfil_med_feil_innhold_stopper_ikke_oppstarten(self):
         for content in ('{"lys": [1]}', '{"lys": "x"}', '[1]', '"x"', '{"lys": {"5": "x", "x": {}}}',
-                        '{"lys": {"%d": {"pct": "x"}}}' % self.smux):
+                        '{"lys": {"%d": {"pct": "x"}}}' % self.smux,
+                        '{"lys": {"%d": {"pct": 0, "hm": 1e999, "t": 0}}}' % self.smux):
             with open(self.bro.USB_HOLD_FILE, "w", encoding="utf-8") as f:
                 f.write(content)
             self.assertEqual(self._restart(), 0, content)
+
+    def test_uendelig_eller_framtidig_tid_gir_ingen_evig_overgang(self):
+        for when in ("1e999", "%.1f" % (time.time() + 3600)):
+            with open(self.bro.USB_HOLD_FILE, "w", encoding="utf-8") as f:
+                f.write('{"lys": {"%d": {"pct": 0, "hm": 100, "t": %s}}}' % (self.smux, when))
+            self.assertEqual(self._restart(), 1, when)
+            self.poll(40)                               # ekte endring skal vises
+            self.assertEqual(self.state(), {"state": "ON", "brightness": 40}, when)
 
     def test_home_manager_modus_glemmer_lagrede_nivaaer(self):
         """Mens appen går i modusen home_manager, ser den ikke radio fra
@@ -1583,16 +1592,19 @@ class TestUtdatertHM(unittest.TestCase):
         self.assertTrue(os.path.exists(self.bro.USB_HOLD_FILE))
         self.assertEqual(self._restart(light_control="home_manager"), 0)
         self.assertFalse(os.path.exists(self.bro.USB_HOLD_FILE))
+        self.bro._finish_batch(self.client, [(self.smux, 30, 210)], [], [], time.time(), "via a separate connection")
+        self.assertFalse(os.path.exists(self.bro.USB_HOLD_FILE))   # ingenting lagres i denne modusen
         self.assertEqual(self._restart(), 0)            # tilbake til hybrid: ingenting gjenopplives
 
     def test_lagring_i_bakgrunnen_venter_ikke_paa_disken(self):
         """Lagringen kan skje fra pinnens lesetråd (radio). Den skal ikke vente
         på disken, og siste tilstand skal alltid vinne."""
         import builtins
-        slow = threading.Event()
+        slow, writing = threading.Event(), threading.Event()
 
         def slow_open(*a, **kw):
-            slow.wait(1.0)
+            writing.set()
+            slow.wait(2.0)
             return builtins.open(*a, **kw)
         self.bro.start_hold_saver()
         self.start_at_100_then_stick_off()
@@ -1602,8 +1614,9 @@ class TestUtdatertHM(unittest.TestCase):
                 self.bro.LAST_USB.pop(self.smux, None)
             t0 = time.time()
             self.bro.save_usb_holds()
+            self.assertTrue(writing.wait(1.0))          # skriveren står fast på disken nå
             self.bro.save_usb_holds()
-            self.assertLess(time.time() - t0, 0.2)
+            self.assertLess(time.time() - t0, 1.0)
             slow.set()
             for _ in range(50):
                 if self.bro._hold_saved[0] == {}:
