@@ -1569,12 +1569,93 @@ class TestUtdatertHM(unittest.TestCase):
         self.bro._finish_batch(self.client, [(self.smux, 30, 210)], [], [], time.time(), "via a separate connection")
         self.assertEqual(self._restart(), 0)
 
+    def test_lagringsfil_med_feil_innhold_stopper_ikke_oppstarten(self):
+        for content in ('{"lys": [1]}', '{"lys": "x"}', '[1]', '"x"', '{"lys": {"5": "x", "x": {}}}',
+                        '{"lys": {"%d": {"pct": "x"}}}' % self.smux):
+            with open(self.bro.USB_HOLD_FILE, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.assertEqual(self._restart(), 0, content)
+
+    def test_home_manager_modus_glemmer_lagrede_nivaaer(self):
+        """Mens appen går i modusen home_manager, ser den ikke radio fra
+        veggbrytere. Lagrede nivåer fra før kan da være utdatert."""
+        self.start_at_100_then_stick_off()
+        self.assertTrue(os.path.exists(self.bro.USB_HOLD_FILE))
+        self.assertEqual(self._restart(light_control="home_manager"), 0)
+        self.assertFalse(os.path.exists(self.bro.USB_HOLD_FILE))
+        self.assertEqual(self._restart(), 0)            # tilbake til hybrid: ingenting gjenopplives
+
+    def test_lagring_i_bakgrunnen_venter_ikke_paa_disken(self):
+        """Lagringen kan skje fra pinnens lesetråd (radio). Den skal ikke vente
+        på disken, og siste tilstand skal alltid vinne."""
+        import builtins
+        slow = threading.Event()
+
+        def slow_open(*a, **kw):
+            slow.wait(1.0)
+            return builtins.open(*a, **kw)
+        self.bro.start_hold_saver()
+        self.start_at_100_then_stick_off()
+        self.bro.open = slow_open
+        try:
+            with self.bro._hold_lock:
+                self.bro.LAST_USB.pop(self.smux, None)
+            t0 = time.time()
+            self.bro.save_usb_holds()
+            self.bro.save_usb_holds()
+            self.assertLess(time.time() - t0, 0.2)
+            slow.set()
+            for _ in range(50):
+                if self.bro._hold_saved[0] == {}:
+                    break
+                time.sleep(0.05)
+        finally:
+            del self.bro.open
+        with open(self.bro.USB_HOLD_FILE, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"lys": {}})
+
     def test_skadet_lagringsfil_ignoreres(self):
         with open(self.bro.USB_HOLD_FILE, "w", encoding="utf-8") as f:
             f.write("{ikke json")
         self.assertEqual(self._restart(), 0)
         self.poll(100)
         self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+
+class TestOppstartRekkefolge(unittest.TestCase):
+    def test_lys_fra_nettsiden_faar_usb_kart_og_lagret_nivaa_ved_oppstart(self):
+        """Review 3.1.5: USB-kartet ble lest før lysene fra nettsiden, så de
+        ble filtrert bort (og de lagrede nivåene med dem)."""
+        fake = FakeHM()
+        try:
+            bro, xc = load_bridge(fake)
+            oid = 990001
+            with open(bro.EXTRA_FILE, "w", encoding="utf-8") as f:
+                json.dump({"lys": [{"id": oid, "navn": "Testlys", "val_id": 1101, "set_id": 1102}]}, f)
+            with open(bro.USB_MAP_FILE, "w", encoding="utf-8") as f:
+                json.dump({"lys": {str(oid): [3000001]}}, f)
+            with open(bro.USB_HOLD_FILE, "w", encoding="utf-8") as f:
+                json.dump({"lys": {str(oid): {"pct": 0, "hm": 100, "t": 0}}}, f)
+
+            class NoStick:
+                def __init__(self, on_radio=None):
+                    pass
+
+                def run(self):
+                    pass
+            orig = bro.usbstick.UsbStick
+            bro.usbstick.UsbStick = NoStick
+            try:
+                bro.apply_profile = lambda: None
+                bro.load_devices()
+            finally:
+                bro.usbstick.UsbStick = orig
+            self.assertIn(oid, bro.USB_MAP)
+            self.assertIn(oid, bro.LAST_USB)
+            self.assertTrue(bro.LAST_USB[oid]["firm"])
+        finally:
+            fake.close()
+
 
 class TestUsbSkala(unittest.TestCase):
     def test_prosent_til_radio(self):

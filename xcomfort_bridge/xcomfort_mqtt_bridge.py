@@ -786,6 +786,8 @@ USB_HOLD_FILE = "/data/usb_hold.json" if os.path.isdir("/data") else \
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "usb_hold.json")
 _hold_save_lock = threading.Lock()
 _hold_saved = [None]    # sist lagrede innhold (unngår unødige skrivinger)
+_hold_save_event = threading.Event()
+_hold_saver = [None]    # lagringstråden (startes sammen med pinnen)
 USB_ACK_S = 3.0        # pinnens kvittering ELLER status fra lampa via Home Manager må komme innen dette
 USB_GRACE_S = 10.0      # rett etter sending: ALLE avvikende verdier fra Home Manager er gamle
 # Siste nivå sendt via pinnen, per lys. Home Manager får ikke vite om
@@ -955,13 +957,38 @@ def _holds_to_save():
 
 
 def save_usb_holds():
-    """Lagrer kvitterte pinne-nivåer til fil. Uten dette ville første
-    avlesning etter en omstart vise Home Managers gamle verdi igjen (den vet
-    ikke om kommandoene fra pinnen), og f.eks. en bevegelsesautomasjon tro at
-    et lys som er av, allerede er på."""
-    with _hold_lock:
-        data = _holds_to_save()
+    """Ber om at kvitterte pinne-nivåer lagres til fil. Uten dette ville
+    første avlesning etter en omstart vise Home Managers gamle verdi igjen (den
+    vet ikke om kommandoene fra pinnen), og f.eks. en bevegelsesautomasjon tro
+    at et lys som er av, allerede er på.
+
+    I drift skriver én lagringstråd i bakgrunnen, alltid siste tilstand, så
+    pinnens lesetråd aldri venter på disken og en eldre tilstand aldri kan
+    overskrive en nyere. Uten lagringstråd (tester) skrives det med en gang."""
+    if _hold_saver[0] is None:
+        _write_usb_holds()
+    else:
+        _hold_save_event.set()
+
+
+def _hold_saver_loop():
+    while True:
+        _hold_save_event.wait()
+        _hold_save_event.clear()
+        _write_usb_holds()
+
+
+def start_hold_saver():
+    if _hold_saver[0] is None:
+        t = threading.Thread(target=_hold_saver_loop, daemon=True, name="usb-hold")
+        _hold_saver[0] = t
+        t.start()
+
+
+def _write_usb_holds():
     with _hold_save_lock:
+        with _hold_lock:
+            data = _holds_to_save()
         if data == _hold_saved[0]:
             return
         try:
@@ -978,18 +1005,25 @@ def load_usb_holds():
     """Leser lagrede pinne-nivåer ved oppstart (bare lys som fortsatt har
     dimmere i USB-kartet). Returnerer antallet."""
     if light_mode() == "home_manager":
+        clear_usb_holds()
         return 0
     try:
         with open(USB_HOLD_FILE, encoding="utf-8") as f:
-            data = json.load(f).get("lys") or {}
+            raw = json.load(f)
     except FileNotFoundError:
         return 0
     except Exception as e:  # noqa: BLE001
         log.warning("Could not read the saved USB stick light levels %s: %s", USB_HOLD_FILE, e)
         return 0
+    data = raw.get("lys") if isinstance(raw, dict) else None
+    if not isinstance(data, dict):
+        log.warning("Ignoring the saved USB stick light levels in %s (unexpected content)", USB_HOLD_FILE)
+        return 0
     n = 0
     with _hold_lock:
         for key, v in data.items():
+            if not isinstance(v, dict):
+                continue
             try:
                 smux, pct = int(key), max(0, min(100, int(v["pct"])))
                 hm = None if v.get("hm") is None else int(v["hm"])
@@ -1002,6 +1036,21 @@ def load_usb_holds():
             n += 1
         _hold_saved[0] = _holds_to_save()
     return n
+
+
+def clear_usb_holds():
+    """Glemmer lagrede pinne-nivåer. Brukes i modusen home_manager: da styres
+    alt via Home Manager, og det som ble lagret før, kan være utdatert når
+    pinnen tas i bruk igjen."""
+    with _hold_save_lock:
+        try:
+            os.remove(USB_HOLD_FILE)
+            log.info("Forgot the saved USB stick light levels (Home Manager only mode)")
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not remove %s: %s", USB_HOLD_FILE, e)
+        _hold_saved[0] = None
 
 
 def publish_usb_holds(client):
@@ -1350,10 +1399,12 @@ def start_usb_stick():
     mode = light_mode()
     if mode == "home_manager":
         log.info("Light control: Home Manager only (the USB stick is not used)")
+        clear_usb_holds()
         return
     log.info("Light control: %s", "USB stick only" if mode == "usb_stick" else
              "hybrid (USB stick, Home Manager as fallback)")
     n = len(load_usb_map())
+    start_hold_saver()
     STICK = usbstick.UsbStick(on_radio=_on_usb_radio)
     threading.Thread(target=STICK.run, daemon=True, name="usb").start()
     if n:
@@ -2970,6 +3021,15 @@ class Api:
 
 # ------------------------------------------------------------------ main --
 
+def load_devices():
+    """Leser enhetene ved oppstart. Rekkefølgen betyr noe: lys som er lagt
+    til fra nettsiden må finnes før USB-kartet og de lagrede pinne-nivåene
+    leses, ellers blir de filtrert bort."""
+    apply_profile()
+    load_extras()
+    start_usb_stick()
+
+
 def main():
     setup_logging(OPTS["log_level"])
     if not str(OPTS["xcomfort_ip"]).strip():
@@ -2993,9 +3053,7 @@ def main():
     MARKISER_CTRL.client = client
 
     global LINK
-    apply_profile()
-    start_usb_stick()
-    load_extras()
+    load_devices()
     if MARKISER_CTRL.markiser:
         log.info("Awnings: position=%s, runtimes=%s, gap=%.1fs, double stop=%s, repeat move=%s",
                  OPTS["awning_position"],
