@@ -2,6 +2,28 @@
 
 From 3.0.0 the changelog is written in English. Older entries are in Norwegian.
 
+## 3.1.4 (2026-11-28)
+
+### Fixed
+- **Lights controlled through the USB stick could later show the wrong state in Home Assistant.** The Home Manager
+  does not know about commands sent through the stick, so it kept reporting the old level. After 10 seconds the
+  app trusted it again, and the full poll every 5 minutes then showed a light as on while it was off, or off
+  while it was on. This affected every light controlled through the stick. Motion automations that check
+  whether the light is already on (or off) then did nothing. Now a level the dimmers have
+  acknowledged stays in Home Assistant until something else actually changes the light:
+  - the stick hears radio to the dimmer from another sender (wall switch, scene or the Home Manager), or
+  - the Home Manager reports a new level that is neither what it had before nor what the stick sent, or
+  - the Home Manager reports the level the stick sent, or the next command goes through the Home Manager.
+  When the stick hears a wall switch, the app asks the Home Manager for the light's level two seconds later, so
+  a press to the same level the Home Manager already had is shown right away too.
+- Commands that were not acknowledged by all dimmers (USB stick only mode) are trusted for 10 seconds, as before.
+  The Home Manager-only mode, the Home Manager fallback, large batches and learning the USB map are unchanged.
+
+### Improved
+- New diagnostic sensor **Stale Home Manager light values ignored**, and the same number on the USB stick page.
+  The log says once per light (at most every 30 minutes) when an old value from the Home Manager is ignored, and
+  when a wall switch or another source releases a light.
+
 ## 3.1.3 (2026-11-06)
 
 ### Fixed

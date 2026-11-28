@@ -253,6 +253,12 @@ sender appen kommandoene **rett til dimmeren**. Lyset reagerer med en gang.
 
 Brytere, termostater og markiser går alltid via Home Manager.
 
+**Tilstanden i Home Assistant holder seg riktig.** Home Manager vet ikke om kommandoer som sendes via pinnen, og
+fortsetter å melde det gamle nivået. Når dimmerne har kvittert for en kommando, ser appen bort fra den gamle
+verdien til noe faktisk endrer lyset: pinnen hører en veggbryter, en scene eller Home Manager snakke med dimmeren,
+eller Home Manager melder et nytt nivå. Ignorerte verdier telles i diagnosesensoren **Stale Home Manager light
+values ignored**.
+
 > Pinnen kan bare brukes av ett program om gangen. Skal du bruke MRF, flytt pinnen til PC-en og sett den
 > tilbake etterpå. Appen bruker Home Manager så lenge pinnen er borte, og finner den igjen av seg selv.
 
