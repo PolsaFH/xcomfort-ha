@@ -15,6 +15,11 @@ Local control of Eaton / Sensio xComfort through the Home Manager. No cloud.
 Plug the xComfort stick **CKOZ-00/13** into the Home Assistant machine. Open **USB stick** on the web page and
 press **Find dimmers**. The lights are then controlled directly over radio, with the Home Manager as fallback.
 
+The Home Manager does not know about commands sent through the stick and keeps reporting the old level. Once the
+dimmers have acknowledged a command, the app keeps showing that level until a wall switch, a scene or the Home
+Manager actually changes the light. Old values that were ignored are counted in the diagnostic sensor **Stale
+Home Manager light values ignored**.
+
 ## Help
 
 Full documentation (English and Norwegian), troubleshooting and examples:

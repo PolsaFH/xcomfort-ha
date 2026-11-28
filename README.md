@@ -261,6 +261,12 @@ Home Assistant, the app sends commands **straight to the dimmer**. The light rea
 
 Switches, thermostats and awnings always go through the Home Manager.
 
+**The state in Home Assistant stays correct.** The Home Manager does not know about commands sent through the
+stick, so it keeps reporting the old level. Once the dimmers have acknowledged a command, the app ignores that old
+value until something actually changes the light: the stick hears a wall switch, a scene or the Home Manager talk
+to the dimmer, or the Home Manager reports a new level. Ignored values are counted in the diagnostic sensor
+**Stale Home Manager light values ignored**.
+
 > The stick can only be used by one program at a time. To use MRF, move the stick to your PC and put it back
 > afterwards. The app uses the Home Manager while the stick is away, and finds it again by itself.
 

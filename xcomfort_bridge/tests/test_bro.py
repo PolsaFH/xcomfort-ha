@@ -997,11 +997,16 @@ class TestUsbPinne(unittest.TestCase):
         fake = FakeHM()
         try:
             bro, xc = load_bridge(fake)
-            bro.LAST_USB[5] = (60, time.time())
-            self.assertTrue(bro.usb_grace(5, 20))
-            self.assertFalse(bro.usb_grace(5, 60))
-            bro.LAST_USB[5] = (60, time.time() - 60)
-            self.assertFalse(bro.usb_grace(5, 20))
+            # Rett etter sending ignoreres alt som avviker
+            bro.LAST_USB[5] = {"pct": 60, "t": time.time(), "hm": 20, "firm": False}
+            self.assertFalse(bro.usb_hold_allows(5, 20))
+            self.assertFalse(bro.usb_hold_allows(5, 35))
+            self.assertTrue(bro.usb_hold_allows(5, 60))      # enig: beskyttelsen oppheves
+            self.assertNotIn(5, bro.LAST_USB)
+            # Ikke kvittert av pinnen: beskyttelsen varer bare USB_GRACE_S (som før)
+            bro.LAST_USB[5] = {"pct": 60, "t": time.time() - 60, "hm": 20, "firm": False}
+            self.assertTrue(bro.usb_hold_allows(5, 20))
+            self.assertNotIn(5, bro.LAST_USB)
         finally:
             fake.close()
 
@@ -1088,6 +1093,282 @@ class TestLysstyring(TestUsbPinne):
             self.assertEqual(bro.light_mode(), "usb_stick")
         finally:
             fake.close()
+
+
+class FakeLink:
+    """Lytte-forbindelse som bare husker hva som sendes."""
+
+    def __init__(self):
+        self.lines = []
+
+    def healthy(self):
+        return True
+
+    def send_lines(self, lines):
+        self.lines += lines
+        return True
+
+    def recently_subscribed(self, oid, seconds=5.0):
+        return False
+
+
+class TestUtdatertHM(unittest.TestCase):
+    """3.1.4: Home Manager vet ikke om kommandoer fra pinnen. Dens gamle verdi
+    (full avlesning hvert 5. min eller lytte-forbindelsen) skal ikke overskrive
+    det pinnen sendte -- men ekte endringer fra andre kilder skal fram."""
+
+    def setUp(self):
+        self.fake = FakeHM(values={110: 100})
+        self.tr = FakeTransport(ack=True)
+        self.bro, self.xc, self.stick, self.smux = TestUsbPinne._bridge_with_stick(self, self.fake, self.tr)
+        self.client = FakeClient()
+        self.bro.MQTT_STATE["client"] = self.client
+        self.bro.save_usb_map(self.bro.USB_MAP)      # fyller også SERIAL_TO_LIGHT, som i drift
+        self.bro.rebuild_registry()
+        self.topic = self.bro.light_state_topic(self.smux)
+
+    def tearDown(self):
+        self.stick.stopping = True
+        self.bro.MQTT_STATE["client"] = None
+        self.bro.LINK = None
+        self.fake.close()
+
+    # -- hjelpere --
+    def poll(self, hm_level=None):
+        if hm_level is not None:
+            self.fake.values[110] = hm_level
+        conn = self.bro.open_hm("test")
+        try:
+            self.bro.poll_lights(self.client, conn)
+        finally:
+            conn.close()
+
+    def listener(self, hm_level):
+        self.bro.on_hm_object(110, "M_D_Test_Val", ["23", "1", "0", str(hm_level)])
+
+    def state(self):
+        return json.loads(self.client.last(self.topic))
+
+    def send_via_stick(self, pct):
+        payload = {"state": "ON", "brightness": pct} if pct else {"state": "OFF"}
+        self.bro._process_command_batch(self.client, [("light", self.smux, json.dumps(payload).encode())])
+
+    def age(self, seconds):
+        """Simulert tid: kommandoen ble sendt `seconds` sekunder tidligere."""
+        self.bro.LAST_USB[self.smux]["t"] -= seconds
+
+    def start_at_100_then_stick_off(self):
+        self.poll()                                   # oppstart: Home Manager er eneste kilde
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+        self.send_via_stick(0)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.assertEqual(self.fake.commands("set_value"), [])   # gikk via pinnen
+        self.assertTrue(self.bro.LAST_USB[self.smux]["firm"])  # kvittert av dimmerne
+
+    # -- kriterium 1: gammel verdi overskriver ikke, uansett tid --
+    def test_gammel_verdi_fra_full_avlesning_ignoreres_etter_115_s(self):
+        self.start_at_100_then_stick_off()
+        self.age(115)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.age(3600)                                # og en time senere
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.assertEqual(self.bro.USB_STATS["gammel_hm"], 2)
+
+    def test_gammel_verdi_fra_lytte_forbindelsen_ignoreres(self):
+        self.start_at_100_then_stick_off()
+        self.listener(100)                            # innenfor 10 s: som før
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.age(115)
+        self.listener(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.assertIn(self.smux, self.bro.LAST_USB)
+
+    # -- kriterium 5: synlighet --
+    def test_teller_og_begrenset_info_logg(self):
+        self.start_at_100_then_stick_off()
+        self.age(115)
+        with self.assertLogs("xcomfort.bridge", level="DEBUG") as cm:
+            self.poll(100)
+            self.listener(100)
+            self.poll(100)
+        info = [r for r in cm.records if r.levelname == "INFO" and "stale value" in r.getMessage()]
+        self.assertEqual(len(info), 1)                # ikke spam
+        self.assertIn("the full poll", info[0].getMessage())
+        self.assertEqual(self.bro.USB_STATS["gammel_hm"], 3)
+        self.assertEqual(self.bro.STATS.snapshot(0)["stale_hm_ignored"], 3)
+        self.assertEqual(self.bro.Api().usb()["gamle_hm"], 3)
+        self.assertEqual(self.bro.Api().usb()["beskyttet"], 1)
+        # Ny INFO-melding først når STALE_LOG_EVERY_S har gått
+        self.bro._stale_logged[self.smux] -= self.bro.STALE_LOG_EVERY_S + 1
+        with self.assertLogs("xcomfort.bridge", level="INFO") as cm:
+            self.poll(100)
+        self.assertEqual(len([r for r in cm.records if "stale value" in r.getMessage()]), 1)
+
+    def test_diagnose_sensor_finnes(self):
+        self.bro.publish_diag_discovery(self.client)
+        cfg = json.loads(self.client.last("homeassistant/sensor/xcomfort_diag_hm_gamle_verdier/config"))
+        self.assertIn("stale_hm_ignored", cfg["value_template"])
+
+    # -- kriterium 2: ekte endringer kommer fram --
+    def test_radio_fra_veggbryter_opphever_beskyttelsen(self):
+        self.start_at_100_then_stick_off()
+        self.age(115)
+        # Pinnens egne meldinger og kvitteringer til pinnen teller ikke
+        self.bro._on_usb_radio(b"", (0x5A, self.bro.usbstick.STICK_ADDR, 2000001))
+        self.bro._on_usb_radio(b"", (0x01, 2000001, self.bro.usbstick.STICK_ADDR))
+        self.bro._on_usb_radio(b"", (0x70, 2000002, 7654321))   # dimmer -> Home Manager
+        self.bro._on_usb_radio(b"", (0x01, 7654321, 2000002))   # kvittering til dimmeren
+        self.assertIn(self.smux, self.bro.LAST_USB)
+        self.assertEqual(self.bro.USB_STATS["frigitt_radio"], 0)
+        # En veggbryter (eller Home Manager) sender til dimmeren
+        self.bro._on_usb_radio(b"", (0x50, 3456789, 2000002))
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        self.assertEqual(self.bro.USB_STATS["frigitt_radio"], 1)
+        self.poll(60)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 60})
+
+    def test_veggbryter_til_samme_nivaa_som_home_manager_trodde(self):
+        """HM tror 100 %, pinnen sendte 0 %, brukeren trykker veggbryteren på
+        (100 %). HM melder fortsatt 100 % -- nå er det riktig og skal vises."""
+        link = FakeLink()
+        self.bro.LINK = link
+        self.bro.USB_REFRESH_DELAY_S = 0.05
+        self.start_at_100_then_stick_off()
+        self.age(115)
+        self.listener(100)
+        self.assertEqual(self.state(), {"state": "OFF"})   # fortsatt gammel
+        self.bro._on_usb_radio(b"", (0x50, 3456789, 2000001))
+        self.bro._on_usb_radio(b"", (0x50, 3456789, 2000001))  # gjentak -> én avlesning
+        time.sleep(0.4)
+        self.assertEqual(link.lines, ["d_obj 110"])     # spør Home Manager med en gang
+        self.listener(100)                              # svaret
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+    def test_ny_verdi_fra_home_manager_som_avviker_fra_begge_vises(self):
+        self.start_at_100_then_stick_off()
+        self.age(115)
+        self.listener(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.listener(40)                               # scene/annen kilde: verken 100 eller 0
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 40})
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        self.assertEqual(self.bro.USB_STATS["frigitt_hm"], 1)
+        self.poll(100)                                  # beskyttelsen er borte
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+    def test_verdier_rett_etter_sending_blir_home_managers_utgangspunkt(self):
+        self.start_at_100_then_stick_off()
+        self.listener(70)                               # innenfor 10 s: ignoreres, HM tror 70
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.age(115)
+        self.poll(70)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.poll(30)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 30})
+
+    def test_ukjent_utgangspunkt_brukes_fra_foerste_avlesning(self):
+        self.send_via_stick(0)                          # ingen avlesning før kommandoen
+        self.assertIsNone(self.bro.LAST_USB[self.smux]["hm"])
+        self.age(115)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.poll(40)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 40})
+
+    # -- kriterium 3: enig med det pinnen sendte --
+    def test_enig_verdi_opphever_beskyttelsen(self):
+        self.poll()
+        self.send_via_stick(50)
+        self.age(115)
+        self.poll(51)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 51})
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+    # -- kriterium 4: ingen regresjon --
+    def test_bare_home_manager_beskytter_ikke(self):
+        self.bro.OPTS["light_control"] = "home_manager"
+        self.poll()
+        self.send_via_stick(0)
+        self.assertEqual([c for _, c in self.fake.commands("set_value")], ["set_value 110 0"])
+        self.assertEqual(self.bro.LAST_USB, {})
+        self.poll(100)                                  # HM har ikke rukket å oppdatere seg
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+        # Selv med en rest av en beskyttelse brukes Home Manager
+        self.bro.LAST_USB[self.smux] = {"pct": 0, "t": 0, "hm": 100, "firm": True}
+        self.assertTrue(self.bro.usb_hold_allows(self.smux, 100))
+
+    def test_kommando_via_home_manager_opphever_beskyttelsen(self):
+        self.start_at_100_then_stick_off()
+        self.bro._finish_batch(self.client, [(self.smux, 30, 210)], [], [], time.time(), "via a separate connection")
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        self.assertEqual(self.bro.HM_LAST[self.smux], 30)
+        self.poll(30)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 30})
+
+    def test_stor_bolk_og_laering_gaar_via_home_manager_uten_beskyttelse(self):
+        self.poll()
+        self.bro.USB_MAP = {self.smux: list(range(1, self.bro.USB_MAX_DIMMERE_HYBRID + 2))}
+        self.send_via_stick(0)
+        self.assertEqual(self.bro.LAST_USB, {})
+        self.bro.USB_MAP = {self.smux: [2000001, 2000002]}
+        self.bro._learning.add(self.smux)
+        try:
+            self.send_via_stick(20)
+        finally:
+            self.bro._learning.discard(self.smux)
+        self.assertEqual(self.bro.LAST_USB, {})
+        self.assertEqual([c for _, c in self.fake.commands("set_value")], ["set_value 110 0", "set_value 110 20"])
+
+    def test_hybrid_uten_kvittering_bruker_home_manager_som_foer(self):
+        self.tr.ack = False
+        self.poll()
+        t0 = time.time()
+        self.send_via_stick(0)
+        self.assertFalse(self.bro.LAST_USB[self.smux]["firm"])
+        self.bro._check_usb_acks([(self.smux, 0, [2000001, 2000002], self.bro.LAST_CMD_AT[self.smux])], t0)
+        self.assertNotIn(self.smux, self.bro.LAST_USB)          # reserven tar over
+        batch = self.bro._pending_commands[:]
+        self.bro._pending_commands.clear()
+        self.bro._process_command_batch(self.client, batch)
+        self.assertEqual([c for _, c in self.fake.commands("set_value")], ["set_value 110 0"])
+        self.poll(0)
+        self.assertEqual(self.state(), {"state": "OFF"})
+
+    def test_ukvittert_bare_pinne_varer_bare_en_kort_stund(self):
+        self.bro.OPTS["light_control"] = "usb_stick"
+        self.tr.ack = False
+        self.poll()
+        self.send_via_stick(0)
+        self.poll(100)                                  # innenfor 10 s
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.age(115)
+        self.poll(100)                                  # som før 3.1.4: vi vet ikke om lampa fikk den
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+
+    def test_bekreftet_via_home_manager_gir_varig_beskyttelse(self):
+        self.tr.ack = False
+        self.poll()
+        t0 = time.time()
+        self.send_via_stick(0)
+        self.bro.PENDING_CONFIRM.pop(self.smux, None)   # lampa meldte 0 % til Home Manager
+        self.bro._check_usb_acks([(self.smux, 0, [2000001, 2000002], self.bro.LAST_CMD_AT[self.smux])], t0)
+        self.assertTrue(self.bro.LAST_USB[self.smux]["firm"])
+
+    def test_omstart_foerste_avlesning_publiseres(self):
+        self.start_at_100_then_stick_off()
+        self.stick.stopping = True
+        # Broen startes på nytt: alt i minnet er borte, Home Manager er eneste kilde
+        self.bro, self.xc = load_bridge(self.fake)
+        self.xc.save_cache({str(self.smux): {"name": "D_A", "val_id": 110, "set_id": 210}})
+        self.client = FakeClient()
+        self.bro.MQTT_STATE["client"] = self.client
+        self.bro.rebuild_registry()
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
 
 
 class TestUsbSkala(unittest.TestCase):
