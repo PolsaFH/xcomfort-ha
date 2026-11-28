@@ -787,10 +787,13 @@ USB_GRACE_S = 10.0      # rett etter sending: ALLE avvikende verdier fra Home Ma
 # hver full avlesning hvert 5. minutt). Så lenge et kvittert pinne-nivå står
 # her, vises ikke Home Managers gamle verdi i HA -- uansett hvor lenge siden
 # det er. Se usb_hold_allows().
-#   lys-smux -> {"pct": sendt %, "t": tid, "hm": det Home Manager trodde, "firm": kvittert}
+#   lys-smux -> {"pct": sendt %, "t": tid, "hm": det Home Manager trodde, "firm": kvittert,
+#                "sending": pinnen sender nå, "radio": {dimmer: (tid, avsender)} hørt mens den sendte}
+# Alle endringer i LAST_USB og alle publiseringer av lysnivå som avhenger av den
+# skjer under _hold_lock, så en avgjørelse ikke kan bli utdatert før den publiseres.
 LAST_USB = {}
 HM_LAST = {}            # lys-smux -> siste nivå Home Manager meldte (det Home Manager tror)
-_hold_lock = threading.Lock()
+_hold_lock = threading.RLock()
 _force_hm = {}          # lys-smux -> tid; neste kommando skal via Home Manager
 USB_STATS = {"bekreftet": 0, "bekreftet_hm": 0, "reserve": 0, "ubekreftet": 0, "stor_bolk": 0,
              "gammel_hm": 0, "frigitt_radio": 0, "frigitt_hm": 0}
@@ -839,7 +842,7 @@ def _on_usb_radio(frame, info):
     if retning == "to dimmer" and kind != RADIO_ACK_KIND:
         # Noen andre enn pinnen (veggbryter, scene, Home Manager) snakker med
         # dimmeren. Da kan nivået ha endret seg -- stol på Home Manager igjen.
-        usb_release_by_radio(smux, src)
+        usb_release_by_radio(smux, src, dst)
     pct, how = LAST_CMD_PCT.get(smux, (None, ""))
     RADIO_LOG.append({"tid": time.strftime("%H:%M:%S"), "lys": REG["names"].get(smux, str(smux)),
                       "retning": retning, "fra": src, "til": dst,
@@ -902,10 +905,12 @@ def usb_hold_allows(smux_id, pct, source="Home Manager"):
         if abs(hold["pct"] - pct) <= 2:
             LAST_USB.pop(smux_id, None)
             return True
-        if time.time() - hold["t"] < USB_GRACE_S:
-            # Home Manager er kanskje midt i noe som skjedde rett før kommandoen
-            # vår. Det den melder nå er uansett det den tror -- husk det.
-            hold["hm"] = pct
+        if hold.get("sending") or time.time() - hold["t"] < USB_GRACE_S:
+            # Rett etter sending vises ingen avvikende verdi. Utgangspunktet (det
+            # Home Manager trodde da vi sendte) beholdes: en verdi som avviker
+            # fra det, er en ekte endring og vises når overgangen er over.
+            if hold["hm"] is None:
+                hold["hm"] = pct
             return False
         if not hold["firm"]:
             LAST_USB.pop(smux_id, None)
@@ -938,28 +943,77 @@ def usb_hold_allows(smux_id, pct, source="Home Manager"):
     return False
 
 
-def usb_release_by_radio(smux_id, sender=None):
+def publish_hm_light(client, smux_id, pct, source):
+    """Publiserer et lysnivå fra Home Manager hvis usb_hold_allows() godtar
+    det. Avgjørelse og publisering skjer under samme lås som kommandoene via
+    pinnen bruker. Ellers kunne en verdi som ble godkjent rett FØR en pinne-
+    kommando bli publisert ETTER den, og bli stående i HA."""
+    with _hold_lock:
+        if not usb_hold_allows(smux_id, pct, source):
+            return False
+        publish_light_state(client, smux_id, pct)
+        return True
+
+
+def usb_release_by_radio(smux_id, sender=None, dimmer=None):
     """Pinnen hørte en radiomelding til en av lysets dimmere fra noen andre
     enn seg selv (veggbryter, scene eller Home Manager). Da kan nivået ha
     endret seg, også til det Home Manager allerede trodde, så Home Managers
     verdi skal vises igjen. Vi spør Home Manager om lyset litt etterpå, så
-    HA ikke må vente på neste fulle avlesning."""
+    HA ikke må vente på neste fulle avlesning.
+
+    Sender pinnen til lyset akkurat nå, vet vi ikke om meldingen kom før eller
+    etter vår kommando. Da noteres den, og _usb_send_done() avgjør det ut fra
+    når dimmeren kvitterte for vår kommando."""
     with _hold_lock:
-        hold = LAST_USB.pop(smux_id, None)
-    if hold is None:
-        return
+        hold = LAST_USB.get(smux_id)
+        if hold is None:
+            return
+        if hold.get("sending"):
+            hold["radio"][dimmer] = (time.time(), sender)
+            return
+        LAST_USB.pop(smux_id, None)
+    _released_by_radio(smux_id, sender)
+
+
+def _released_by_radio(smux_id, sender):
     USB_STATS["frigitt_radio"] += 1
     log.info("Light %s: the USB stick heard radio to its dimmer from %s (wall switch, scene or Home Manager) "
              "-- showing the Home Manager's value again", _light_name(smux_id), sender or "another sender")
     _schedule_refresh(smux_id)
 
 
+def _usb_send_done(lights, stick):
+    """Pinnen er ferdig med å sende til disse lysene. Radio fra andre som ble
+    hørt MENS den sendte, opphever beskyttelsen bare hvis den kom etter at
+    dimmeren kvitterte for vår kommando (eller dimmeren ikke kvitterte). Kom
+    den før, er vår kommando den siste dimmeren fikk."""
+    last_ack = getattr(stick, "last_ack", {}) or {}
+    released = []
+    with _hold_lock:
+        for smux_id, brightness, _ in lights:
+            hold = LAST_USB.get(smux_id)
+            if hold is None or not hold.get("sending"):
+                continue
+            hold["sending"] = False
+            for dimmer, (t_radio, sender) in hold["radio"].items():
+                t_ack = last_ack.get(int(dimmer)) if dimmer is not None else None
+                if t_ack is None or t_radio > t_ack:
+                    LAST_USB.pop(smux_id, None)
+                    released.append((smux_id, sender))
+                    break
+            hold["radio"] = {}
+    for smux_id, sender in released:
+        _released_by_radio(smux_id, sender)
+
+
 def _schedule_refresh(smux_id):
-    if smux_id in _refresh_timers:
-        return  # en radiomelding kommer ofte flere ganger (gjentak) -- én avlesning holder
-    t = threading.Timer(USB_REFRESH_DELAY_S, _refresh_light, args=(smux_id,))
-    t.daemon = True
-    _refresh_timers[smux_id] = t
+    with _hold_lock:
+        if smux_id in _refresh_timers:
+            return  # en radiomelding kommer ofte flere ganger (gjentak) -- én avlesning holder
+        t = threading.Timer(USB_REFRESH_DELAY_S, _refresh_light, args=(smux_id,))
+        t.daemon = True
+        _refresh_timers[smux_id] = t
     t.start()
 
 
@@ -967,7 +1021,8 @@ def _refresh_light(smux_id):
     """Spør Home Manager om nivået til ett lys på lytte-forbindelsen (ingen
     radiotrafikk). Svaret kommer tilbake via on_hm_object. Uten lytte-
     forbindelse leser pollingen uansett ofte."""
-    _refresh_timers.pop(smux_id, None)
+    with _hold_lock:
+        _refresh_timers.pop(smux_id, None)
     link = LINK
     val_id = xc.load_cache().get(str(smux_id), {}).get("val_id")
     if link is None or not link.healthy() or not val_id:
@@ -1041,10 +1096,11 @@ def _try_usb(client, batch, t_start):
         return batch
     # Vis ny tilstand i HA med en gang; sendingen til mange dimmere kan ta litt tid
     t_pre = time.time()
-    for smux_id, brightness, _ in lights:
-        with _hold_lock:
-            LAST_USB[smux_id] = {"pct": brightness, "t": t_pre, "hm": HM_LAST.get(smux_id), "firm": False}
-        publish_light_state(client, smux_id, brightness, force=True)
+    with _hold_lock:
+        for smux_id, brightness, _ in lights:
+            LAST_USB[smux_id] = {"pct": brightness, "t": t_pre, "hm": HM_LAST.get(smux_id), "firm": False,
+                                 "sending": True, "radio": {}}
+            publish_light_state(client, smux_id, brightness, force=True)
     result = stick.set_levels(targets) if stick is not None else None
     if result is None:
         with _hold_lock:
@@ -1065,6 +1121,7 @@ def _try_usb(client, batch, t_start):
             _usb_confirmed(light[0], t0, light[2])
         else:
             unconfirmed.append(light + (LAST_CMD_AT.get(light[0]),))
+    _usb_send_done(lights, stick)
     if unconfirmed:
         threading.Timer(USB_ACK_S, _check_usb_acks, args=(unconfirmed, t0, mode == "hybrid")).start()
     return rest
@@ -1250,17 +1307,16 @@ def _finish_batch(client, armed_lights, armed_switches, applied_climate, t_start
         log.info("Command batch (%d sent %s, %.2fs after HA asked): %s",
                  n, how, time.time() - t_start, names)
     now = time.time()
-    if not usb and armed_lights:
-        # Sendt via Home Manager: nå vet den nivået, så verdiene den melder er ferske
-        with _hold_lock:
-            for smux_id, brightness, _ in armed_lights:
+    with _hold_lock:
+        for smux_id, brightness, _ in armed_lights:
+            if not usb:
+                # Sendt via Home Manager: nå vet den nivået, så verdiene den melder er ferske
                 LAST_USB.pop(smux_id, None)
                 HM_LAST[smux_id] = brightness
-    for smux_id, brightness, _ in armed_lights:
-        publish_light_state(client, smux_id, brightness, force=True)
-        PENDING_CONFIRM[smux_id] = (brightness, now)
-        LAST_CMD_AT[smux_id] = now
-        LAST_CMD_PCT[smux_id] = (brightness, how)
+            publish_light_state(client, smux_id, brightness, force=True)
+            PENDING_CONFIRM[smux_id] = (brightness, now)
+            LAST_CMD_AT[smux_id] = now
+            LAST_CMD_PCT[smux_id] = (brightness, how)
     for smux_id, on, _ in armed_switches:
         publish_switch_state(client, smux_id, on, force=True)
     for smux_id, target in applied_climate:
@@ -1881,8 +1937,7 @@ def poll_lights(client, conn):
         if v is None:
             continue
         pct = max(0, min(100, round(v)))
-        if usb_hold_allows(smux_id, pct, "the full poll"):
-            publish_light_state(client, smux_id, pct)
+        publish_hm_light(client, smux_id, pct, "the full poll")
 
 
 def poll_switches(client, conn):
@@ -2337,8 +2392,7 @@ def on_hm_object(oid, name, fields):
         if v is not None:
             smux = REG["val_to_light"][oid]
             pct = max(0, min(100, round(v)))
-            if usb_hold_allows(smux, pct, "the listener connection"):
-                publish_light_state(client, smux, pct)
+            if publish_hm_light(client, smux, pct, "the listener connection"):
                 note_change("lys", smux, pct, f"{REG['names'].get(smux, smux)}: {pct} %" if pct else
                             f"{REG['names'].get(smux, smux)}: off")
     if oid in REG["light_ids"]:

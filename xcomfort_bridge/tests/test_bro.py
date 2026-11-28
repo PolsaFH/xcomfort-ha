@@ -1258,15 +1258,104 @@ class TestUtdatertHM(unittest.TestCase):
         self.poll(100)                                  # beskyttelsen er borte
         self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
 
-    def test_verdier_rett_etter_sending_blir_home_managers_utgangspunkt(self):
+    def test_ekte_endring_innenfor_10_s_vises_etter_overgangen(self):
+        """Review 3.1.4: HM 100 %, pinnen sender 0 %, en annen kilde setter 40 %
+        innen 10 s uten at pinnen hører det. 40 % skal ikke bli «gammel verdi»."""
         self.start_at_100_then_stick_off()
-        self.listener(70)                               # innenfor 10 s: ignoreres, HM tror 70
+        self.listener(40)                               # innenfor 10 s: vises ikke ennå
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.assertEqual(self.bro.LAST_USB[self.smux]["hm"], 100)   # utgangspunktet beholdes
+        self.age(115)
+        self.poll(40)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 40})
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+
+    def test_gammel_verdi_innenfor_10_s_er_fortsatt_gammel_etterpaa(self):
+        self.start_at_100_then_stick_off()
+        self.listener(100)
+        self.age(115)
+        self.poll(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+
+    def _interleave(self, hm_path):
+        """Review 3.1.4: en HM-verdi godkjennes rett FØR en pinne-kommando, men
+        publiseres først etter den. Sluttilstanden skal være pinnens."""
+        self.poll()                                     # HM 100 %, HA viser ON
+        decided, go = threading.Event(), threading.Event()
+        orig = self.bro.usb_hold_allows
+
+        def slow_allows(*a, **kw):
+            ok = orig(*a, **kw)
+            decided.set()
+            go.wait(1.0)                                # «tråden blir avbrutt» her
+            return ok
+        self.bro.usb_hold_allows = slow_allows
+        try:
+            hm = threading.Thread(target=hm_path)
+            hm.start()
+            self.assertTrue(decided.wait(2.0))
+            self.bro.usb_hold_allows = orig
+            cmd = threading.Thread(target=self.send_via_stick, args=(0,))
+            cmd.start()
+            time.sleep(0.3)
+            go.set()
+            hm.join(3.0)
+            cmd.join(5.0)
+        finally:
+            self.bro.usb_hold_allows = orig
+            go.set()
         self.assertEqual(self.state(), {"state": "OFF"})
         self.age(115)
-        self.poll(70)
+        self.listener(100)
         self.assertEqual(self.state(), {"state": "OFF"})
-        self.poll(30)
-        self.assertEqual(self.state(), {"state": "ON", "brightness": 30})
+
+    def test_hm_verdi_godkjent_foer_kommando_publiseres_ikke_etter_den_lytter(self):
+        self._interleave(lambda: self.listener(100))
+
+    def test_hm_verdi_godkjent_foer_kommando_publiseres_ikke_etter_den_avlesning(self):
+        self._interleave(lambda: self.poll(100))
+
+    def _send_with_radio(self, before):
+        """Radio fra en veggbryter mens pinnen sender til lyset."""
+        stick = self.bro.STICK
+        orig = stick.set_levels
+
+        def set_levels(targets):
+            if before:
+                self.bro._on_usb_radio(b"", (0x50, 3456789, 2000002))
+            res = orig(targets)
+            if not before:
+                time.sleep(0.02)
+                self.bro._on_usb_radio(b"", (0x50, 3456789, 2000002))
+            return res
+        stick.set_levels = set_levels
+        try:
+            self.send_via_stick(0)
+        finally:
+            stick.set_levels = orig
+
+    def test_radio_foer_pinnens_kommando_opphever_ikke_beskyttelsen(self):
+        """Review 3.1.4: veggbryteren ble trykket rett før pinnen sendte. Pinnens
+        kommando kom sist og er kvittert, så beskyttelsen skal gjelde."""
+        self.poll()
+        self._send_with_radio(before=True)
+        self.assertTrue(self.bro.LAST_USB[self.smux]["firm"])
+        self.assertFalse(self.bro.LAST_USB[self.smux]["sending"])
+        self.assertEqual(self.bro.USB_STATS["frigitt_radio"], 0)
+        self.age(115)
+        self.listener(100)
+        self.assertEqual(self.state(), {"state": "OFF"})
+
+    def test_radio_etter_kvittering_under_sending_opphever_beskyttelsen(self):
+        self.bro.USB_REFRESH_DELAY_S = 60               # ingen ekte avlesning i testen
+        self.poll()
+        self._send_with_radio(before=False)
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        self.assertEqual(self.bro.USB_STATS["frigitt_radio"], 1)
+        self.listener(100)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 100})
+        for t in list(self.bro._refresh_timers.values()):
+            t.cancel()
 
     def test_ukjent_utgangspunkt_brukes_fra_foerste_avlesning(self):
         self.send_via_stick(0)                          # ingen avlesning før kommandoen
