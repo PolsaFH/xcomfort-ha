@@ -30,6 +30,7 @@ import collections
 import datetime as _dt
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -47,7 +48,7 @@ import usbstick
 import web
 import xcomfort_local_control as xc
 
-BRIDGE_VERSION = "3.1.4"
+BRIDGE_VERSION = "3.1.5"
 
 # ------------------------------------------------------------ innstillinger --
 
@@ -780,6 +781,14 @@ STICK = None
 USB_MAP_FILE = "/data/usb_kart.json" if os.path.isdir("/data") else \
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "usb_kart.json")
 USB_MAP = {}            # lys-smux -> [serienr, ...]
+# Kvitterte pinne-nivåer lagres her, så beskyttelsen mot Home Managers gamle
+# verdier overlever omstart (oppdatering av appen, omstart av HA eller maskinen).
+USB_HOLD_FILE = "/data/usb_hold.json" if os.path.isdir("/data") else \
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "usb_hold.json")
+_hold_save_lock = threading.Lock()
+_hold_saved = [None]    # sist lagrede innhold (unngår unødige skrivinger)
+_hold_save_event = threading.Event()
+_hold_saver = [None]    # lagringstråden (startes sammen med pinnen)
 USB_ACK_S = 3.0        # pinnens kvittering ELLER status fra lampa via Home Manager må komme innen dette
 USB_GRACE_S = 10.0      # rett etter sending: ALLE avvikende verdier fra Home Manager er gamle
 # Siste nivå sendt via pinnen, per lys. Home Manager får ikke vite om
@@ -943,16 +952,135 @@ def usb_hold_allows(smux_id, pct, source="Home Manager"):
     return False
 
 
+def _holds_to_save():
+    return {str(k): {"pct": v["pct"], "hm": v["hm"], "t": round(v["t"], 1)}
+            for k, v in LAST_USB.items() if v.get("firm") and not v.get("sending")}
+
+
+def save_usb_holds():
+    """Ber om at kvitterte pinne-nivåer lagres til fil. Uten dette ville
+    første avlesning etter en omstart vise Home Managers gamle verdi igjen (den
+    vet ikke om kommandoene fra pinnen), og f.eks. en bevegelsesautomasjon tro
+    at et lys som er av, allerede er på.
+
+    I drift skriver én lagringstråd i bakgrunnen, alltid siste tilstand, så
+    pinnens lesetråd aldri venter på disken og en eldre tilstand aldri kan
+    overskrive en nyere. Uten lagringstråd (tester) skrives det med en gang."""
+    if _hold_saver[0] is None:
+        _write_usb_holds()
+    else:
+        _hold_save_event.set()
+
+
+def _hold_saver_loop():
+    while True:
+        _hold_save_event.wait()
+        _hold_save_event.clear()
+        _write_usb_holds()
+
+
+def start_hold_saver():
+    if _hold_saver[0] is None:
+        t = threading.Thread(target=_hold_saver_loop, daemon=True, name="usb-hold")
+        _hold_saver[0] = t
+        t.start()
+
+
+def _write_usb_holds():
+    if light_mode() == "home_manager":
+        return      # alt går via Home Manager; ingenting å huske
+    with _hold_save_lock:
+        with _hold_lock:
+            data = _holds_to_save()
+        if data == _hold_saved[0]:
+            return
+        try:
+            tmp = USB_HOLD_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"lys": data}, f)
+            os.replace(tmp, USB_HOLD_FILE)
+            _hold_saved[0] = data
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not save the USB stick light levels to %s: %s", USB_HOLD_FILE, e)
+
+
+def load_usb_holds():
+    """Leser lagrede pinne-nivåer ved oppstart (bare lys som fortsatt har
+    dimmere i USB-kartet). Returnerer antallet."""
+    if light_mode() == "home_manager":
+        clear_usb_holds()
+        return 0
+    try:
+        with open(USB_HOLD_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except Exception as e:  # noqa: BLE001
+        log.warning("Could not read the saved USB stick light levels %s: %s", USB_HOLD_FILE, e)
+        return 0
+    data = raw.get("lys") if isinstance(raw, dict) else None
+    if not isinstance(data, dict):
+        log.warning("Ignoring the saved USB stick light levels in %s (unexpected content)", USB_HOLD_FILE)
+        return 0
+    n = 0
+    with _hold_lock:
+        for key, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                smux, pct = int(key), max(0, min(100, int(v["pct"])))
+                hm = None if v.get("hm") is None else max(0, min(100, int(v["hm"])))
+                t = float(v.get("t", 0))
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+                continue
+            if not math.isfinite(t) or t > time.time():
+                t = 0.0     # ugyldig eller framtidig tid: ingen overgangsperiode
+            if smux not in USB_MAP or smux in LAST_USB:
+                continue
+            LAST_USB[smux] = {"pct": pct, "t": t, "hm": hm, "firm": True, "sending": False, "radio": {}}
+            n += 1
+        _hold_saved[0] = _holds_to_save()
+    return n
+
+
+def clear_usb_holds():
+    """Glemmer lagrede pinne-nivåer. Brukes i modusen home_manager: da styres
+    alt via Home Manager, og det som ble lagret før, kan være utdatert når
+    pinnen tas i bruk igjen."""
+    with _hold_save_lock:
+        try:
+            os.remove(USB_HOLD_FILE)
+            log.info("Forgot the saved USB stick light levels (Home Manager only mode)")
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not remove %s: %s", USB_HOLD_FILE, e)
+        _hold_saved[0] = None
+
+
+def publish_usb_holds(client):
+    """Viser lagrede pinne-nivåer i HA (etter omstart kan HA ha en gammel
+    verdi liggende)."""
+    with _hold_lock:
+        for smux_id, hold in LAST_USB.items():
+            if hold.get("firm") and not hold.get("sending"):
+                publish_light_state(client, smux_id, hold["pct"], force=True)
+
+
 def publish_hm_light(client, smux_id, pct, source):
     """Publiserer et lysnivå fra Home Manager hvis usb_hold_allows() godtar
     det. Avgjørelse og publisering skjer under samme lås som kommandoene via
     pinnen bruker. Ellers kunne en verdi som ble godkjent rett FØR en pinne-
     kommando bli publisert ETTER den, og bli stående i HA."""
     with _hold_lock:
+        had_hold = smux_id in LAST_USB
         if not usb_hold_allows(smux_id, pct, source):
             return False
         publish_light_state(client, smux_id, pct)
-        return True
+        released = had_hold and smux_id not in LAST_USB
+    if released:
+        save_usb_holds()
+    return True
 
 
 def usb_release_by_radio(smux_id, sender=None, dimmer=None):
@@ -977,6 +1105,7 @@ def usb_release_by_radio(smux_id, sender=None, dimmer=None):
 
 
 def _released_by_radio(smux_id, sender):
+    save_usb_holds()
     USB_STATS["frigitt_radio"] += 1
     log.info("Light %s: the USB stick heard radio to its dimmer from %s (wall switch, scene or Home Manager) "
              "-- showing the Home Manager's value again", _light_name(smux_id), sender or "another sender")
@@ -1145,9 +1274,17 @@ def _try_usb(client, batch, t_start):
     finally:
         if not finished:
             _usb_send_aborted(lights, stick)
+        save_usb_holds()
 
 
 def _check_usb_acks(lights, t0, fallback=True):
+    try:
+        _check_usb_acks_inner(lights, t0, fallback)
+    finally:
+        save_usb_holds()
+
+
+def _check_usb_acks_inner(lights, t0, fallback):
     stick = STICK
     for light in lights:
         smux_id, brightness, serials = light[:3]
@@ -1267,14 +1404,20 @@ def start_usb_stick():
     mode = light_mode()
     if mode == "home_manager":
         log.info("Light control: Home Manager only (the USB stick is not used)")
+        clear_usb_holds()
         return
     log.info("Light control: %s", "USB stick only" if mode == "usb_stick" else
              "hybrid (USB stick, Home Manager as fallback)")
     n = len(load_usb_map())
+    start_hold_saver()
     STICK = usbstick.UsbStick(on_radio=_on_usb_radio)
     threading.Thread(target=STICK.run, daemon=True, name="usb").start()
     if n:
         log.info("USB map loaded: %d lights have dimmer serial numbers", n)
+        held = load_usb_holds()
+        if held:
+            log.info("Restored %d light levels sent through the USB stick before the restart (the Home Manager "
+                     "does not know about them)", held)
     else:
         log.info("No USB map yet (use USB stick -> Find dimmers on the web page) -- the stick is not used for lights until then")
 
@@ -1337,6 +1480,8 @@ def _finish_batch(client, armed_lights, armed_switches, applied_climate, t_start
             PENDING_CONFIRM[smux_id] = (brightness, now)
             LAST_CMD_AT[smux_id] = now
             LAST_CMD_PCT[smux_id] = (brightness, how)
+    if not usb and armed_lights:
+        save_usb_holds()
     for smux_id, on, _ in armed_switches:
         publish_switch_state(client, smux_id, on, force=True)
     for smux_id, target in applied_climate:
@@ -1874,6 +2019,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
     log.info("Connected to the MQTT broker")
     client.publish(AVAILABILITY_TOPIC, "online", qos=1, retain=True)
     publish_discovery(client)
+    publish_usb_holds(client)
     for topic in ("xcomfort/light/+/set", "xcomfort/switch/+/set", "xcomfort/cover/+/set",
                   "xcomfort/cover/+/set_position", "xcomfort/climate/+/temp_set",
                   "xcomfort/onofflight/+/set"):
@@ -2880,6 +3026,15 @@ class Api:
 
 # ------------------------------------------------------------------ main --
 
+def load_devices():
+    """Leser enhetene ved oppstart. Rekkefølgen betyr noe: lys som er lagt
+    til fra nettsiden må finnes før USB-kartet og de lagrede pinne-nivåene
+    leses, ellers blir de filtrert bort."""
+    apply_profile()
+    load_extras()
+    start_usb_stick()
+
+
 def main():
     setup_logging(OPTS["log_level"])
     if not str(OPTS["xcomfort_ip"]).strip():
@@ -2903,9 +3058,7 @@ def main():
     MARKISER_CTRL.client = client
 
     global LINK
-    apply_profile()
-    start_usb_stick()
-    load_extras()
+    load_devices()
     if MARKISER_CTRL.markiser:
         log.info("Awnings: position=%s, runtimes=%s, gap=%.1fs, double stop=%s, repeat move=%s",
                  OPTS["awning_position"],

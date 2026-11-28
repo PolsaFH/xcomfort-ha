@@ -18,7 +18,8 @@ press **Find dimmers**. The lights are then controlled directly over radio, with
 The Home Manager does not know about commands sent through the stick and keeps reporting the old level. Once the
 dimmers have acknowledged a command, the app keeps showing that level until a wall switch, a scene or the Home
 Manager actually changes the light. Old values that were ignored are counted in the diagnostic sensor **Stale
-Home Manager light values ignored**.
+Home Manager light values ignored**. The levels are saved, so this also holds after a restart. While the app is
+not running the stick cannot hear wall switches; the next command or Home Manager change corrects the state.
 
 ## Help
 
