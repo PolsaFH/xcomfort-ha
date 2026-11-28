@@ -1007,6 +1007,19 @@ def _usb_send_done(lights, stick):
         _released_by_radio(smux_id, sender)
 
 
+def _usb_send_aborted(lights, stick):
+    """Et unntak avbrøt sendingen via pinnen. Ukvitterte hold fjernes (vi vet
+    ikke om lampa fikk kommandoen, så Home Managers verdi gjelder, som før
+    3.1.4). Kvitterte hold avsluttes som en vanlig sending, også radio som ble
+    hørt underveis. Ellers kunne et lys bli stående som «sender» for alltid."""
+    with _hold_lock:
+        for smux_id, _, _ in lights:
+            hold = LAST_USB.get(smux_id)
+            if hold is not None and hold.get("sending") and not hold["firm"]:
+                LAST_USB.pop(smux_id, None)
+    _usb_send_done(lights, stick)
+
+
 def _schedule_refresh(smux_id):
     with _hold_lock:
         if smux_id in _refresh_timers:
@@ -1096,35 +1109,42 @@ def _try_usb(client, batch, t_start):
         return batch
     # Vis ny tilstand i HA med en gang; sendingen til mange dimmere kan ta litt tid
     t_pre = time.time()
-    with _hold_lock:
-        for smux_id, brightness, _ in lights:
-            LAST_USB[smux_id] = {"pct": brightness, "t": t_pre, "hm": HM_LAST.get(smux_id), "firm": False,
-                                 "sending": True, "radio": {}}
-            publish_light_state(client, smux_id, brightness, force=True)
-    result = stick.set_levels(targets) if stick is not None else None
-    if result is None:
+    finished = False    # holdene er ryddet; ellers rydder finally (unntak midt i sendingen)
+    try:
         with _hold_lock:
-            for smux_id, _, _ in lights:
-                LAST_USB.pop(smux_id, None)
-        if mode == "hybrid":
-            return batch  # pinnen virker ikke -- alt går via Home Manager
-        log.error("USB stick only is selected, but the stick is not working: %d lights were NOT controlled (%s)",
-                  len(lights), ", ".join(str(REG["names"].get(s, s)) for s, _, _ in lights))
-        STATS.add(failed=len(lights))
+            for smux_id, brightness, _ in lights:
+                LAST_USB[smux_id] = {"pct": brightness, "t": t_pre, "hm": HM_LAST.get(smux_id), "firm": False,
+                                     "sending": True, "radio": {}}
+                publish_light_state(client, smux_id, brightness, force=True)
+        result = stick.set_levels(targets) if stick is not None else None
+        if result is None:
+            with _hold_lock:
+                for smux_id, _, _ in lights:
+                    LAST_USB.pop(smux_id, None)
+            finished = True
+            if mode == "hybrid":
+                return batch  # pinnen virker ikke -- alt går via Home Manager
+            log.error("USB stick only is selected, but the stick is not working: %d lights were NOT controlled "
+                      "(%s)", len(lights), ", ".join(str(REG["names"].get(s, s)) for s, _, _ in lights))
+            STATS.add(failed=len(lights))
+            return rest
+        t0, acked = result
+        _finish_batch(client, [(s, b, None) for s, b, _ in lights], [], [], t_start, "via the USB stick", usb=True)
+        unconfirmed = []
+        for light in lights:
+            if all(int(x) in acked for x in light[2]):
+                _usb_firm(light[0], light[1])
+                _usb_confirmed(light[0], t0, light[2])
+            else:
+                unconfirmed.append(light + (LAST_CMD_AT.get(light[0]),))
+        _usb_send_done(lights, stick)
+        finished = True
+        if unconfirmed:
+            threading.Timer(USB_ACK_S, _check_usb_acks, args=(unconfirmed, t0, mode == "hybrid")).start()
         return rest
-    t0, acked = result
-    _finish_batch(client, [(s, b, None) for s, b, _ in lights], [], [], t_start, "via the USB stick", usb=True)
-    unconfirmed = []
-    for light in lights:
-        if all(int(x) in acked for x in light[2]):
-            _usb_firm(light[0], light[1])
-            _usb_confirmed(light[0], t0, light[2])
-        else:
-            unconfirmed.append(light + (LAST_CMD_AT.get(light[0]),))
-    _usb_send_done(lights, stick)
-    if unconfirmed:
-        threading.Timer(USB_ACK_S, _check_usb_acks, args=(unconfirmed, t0, mode == "hybrid")).start()
-    return rest
+    finally:
+        if not finished:
+            _usb_send_aborted(lights, stick)
 
 
 def _check_usb_acks(lights, t0, fallback=True):

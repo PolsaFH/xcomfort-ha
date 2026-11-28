@@ -1346,6 +1346,52 @@ class TestUtdatertHM(unittest.TestCase):
         self.listener(100)
         self.assertEqual(self.state(), {"state": "OFF"})
 
+    def _send_raising(self):
+        try:
+            self.send_via_stick(0)
+        except RuntimeError:
+            pass                                        # kommandoarbeideren logger og fortsetter
+
+    def test_unntak_i_pinnen_etterlater_ikke_hold_som_sender(self):
+        """Review 3.1.4 runde 2: et unntak midt i sendingen skal ikke gi et
+        hold som «sender» for alltid og blokkerer Home Managers verdier."""
+        self.poll()
+        stick = self.bro.STICK
+
+        def boom(targets):
+            raise RuntimeError("uventet feil i pinnen")
+        orig, stick.set_levels = stick.set_levels, boom
+        try:
+            self._send_raising()
+        finally:
+            stick.set_levels = orig
+        self.assertNotIn(self.smux, self.bro.LAST_USB)  # ukvittert: Home Manager gjelder, som før
+        self.listener(40)
+        self.assertEqual(self.state(), {"state": "ON", "brightness": 40})
+
+    def test_unntak_etter_kvittering_avslutter_sendingen(self):
+        self.poll()
+        orig = self.bro._usb_confirmed
+
+        def boom(*a):
+            raise RuntimeError("uventet feil etter kvittering")
+        self.bro._usb_confirmed = boom
+        try:
+            self._send_raising()
+        finally:
+            self.bro._usb_confirmed = orig
+        hold = self.bro.LAST_USB[self.smux]
+        self.assertTrue(hold["firm"])
+        self.assertFalse(hold["sending"])
+        self.age(3600)
+        self.listener(100)                              # gammel verdi: fortsatt beskyttet
+        self.assertEqual(self.state(), {"state": "OFF"})
+        self.bro.USB_REFRESH_DELAY_S = 60
+        self.bro._on_usb_radio(b"", (0x50, 3456789, 2000002))   # veggbryter: slippes straks
+        self.assertNotIn(self.smux, self.bro.LAST_USB)
+        for t in list(self.bro._refresh_timers.values()):
+            t.cancel()
+
     def test_radio_etter_kvittering_under_sending_opphever_beskyttelsen(self):
         self.bro.USB_REFRESH_DELAY_S = 60               # ingen ekte avlesning i testen
         self.poll()
