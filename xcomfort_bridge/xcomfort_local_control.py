@@ -646,11 +646,11 @@ SENSORS = [
     ("Ventilasjon", "Drift", 234899, ""),
     ("Ventilasjon", "Tett filter", 231939, ""),
     ("Ventilasjon", "Overoppheting", 232677, ""),
-    # Vannbåren varme i teknisk rom (IKKE ventilasjonen, selv om sonen her
-    # heter det): turvann og returvann, samme fysiske føler, serienr. 2194897.
+    # Vannbåren varme i teknisk rom (IKKE ventilasjonen): turvann og
+    # returvann, samme fysiske føler, serienr. 2194897.
     # Retur er et termostat-objekt (TH_Teknisk029), så broen viser målt verdi.
-    ("Ventilasjon", "Retur", 29019, "°C"),
-    ("Ventilasjon", "Tur", 19921, "°C"),
+    ("Teknisk rom", "Retur", 29019, "°C"),
+    ("Teknisk rom", "Tur", 19921, "°C"),
     # Markisenes egne "Kjøretid"-innstillinger (sekunder) -- eksponeres som
     # vanlige sensorer slik at en Home Assistant-automasjon kan lese SAMME
     # tall som xComfort-kontrolleren selv bruker, i stedet for at vi

@@ -48,7 +48,7 @@ import usbstick
 import web
 import xcomfort_local_control as xc
 
-BRIDGE_VERSION = "3.1.6"
+BRIDGE_VERSION = "3.1.7"
 
 # ------------------------------------------------------------ innstillinger --
 
@@ -163,6 +163,9 @@ ORIGIN = {"name": "xComfort local bridge", "sw_version": BRIDGE_VERSION}
 CONTINUOUS_SENSORS = [s for s in xc.SENSORS if s[3]]
 BINARY_SENSORS = [s for s in xc.SENSORS if not s[3]]
 BINARY_NAMES = {s: f"{z} {n}" for z, n, s, _ in BINARY_SENSORS}
+# Sensorer som egentlig er termostater (type 7): ønsket temperatur som en egen
+# sensor, bare til å se på. {id: (rom, navn)}. Styringen ligger i xComfort.
+TARGET_SENSORS = {29019: ("Teknisk rom", "Ønsket temperatur")}
 
 MARKISE_COMMAND_TO_ACTION = {"OPEN": "ut", "CLOSE": "inn", "STOP": "stopp"}
 BALKONG_RESET_BUTTON_ID = "balkong_reset"
@@ -388,6 +391,10 @@ def sensor_state_topic(i):
     return f"xcomfort/sensor/{i}/state"
 
 
+def sensor_target_topic(i):
+    return f"xcomfort/sensor/{i}/target"
+
+
 def binary_sensor_state_topic(i):
     return f"xcomfort/binary_sensor/{i}/state"
 
@@ -503,6 +510,16 @@ def publish_sensor_discovery(client):
         if name.lower() in diagnostic_names:
             payload["entity_category"] = "diagnostic"
         _pub_disc(client, "sensor", f"xcomfort_{smux_id}", payload)
+    for smux_id, (zone, name) in TARGET_SENSORS.items():
+        _pub_disc(client, "sensor", f"xcomfort_{smux_id}_target", {
+            "name": name,
+            "unique_id": f"xcomfort_sensor_{smux_id}_target",
+            "state_topic": sensor_target_topic(smux_id),
+            "unit_of_measurement": "°C",
+            "device_class": "temperature",
+            "state_class": "measurement",
+            "device": device_block(zone),
+        })
 
 
 def publish_binary_sensor_discovery(client):
@@ -2130,7 +2147,10 @@ def poll_continuous_sensors(client, conn):
     text = _batch_d_obj(conn, ids, wait=0.8)
     found = {int(o): float(v) for o, v in SENSOR_VALUE_RE.findall(text)}
     # En sensor som egentlig er en termostat: vis målt, ikke ønsket (se sensor_value)
-    found.update({int(o): float(cur) for o, _set, cur, _off in THERMOSTAT_SENSOR_RE.findall(text)})
+    for oid_str, target, current, _off in THERMOSTAT_SENSOR_RE.findall(text):
+        found[int(oid_str)] = float(current)
+        if int(oid_str) in TARGET_SENSORS:
+            publish_state(client, sensor_target_topic(int(oid_str)), str(float(target)))
     for smux_id in ids:
         if smux_id in found:
             publish_state(client, sensor_state_topic(smux_id), str(found[smux_id]))
@@ -2487,6 +2507,7 @@ def clear_builtin_devices():
                 CONTINUOUS_SENSORS, BINARY_SENSORS, BUTTONS):
         lst[:] = []
     BINARY_NAMES.clear()
+    TARGET_SENSORS.clear()
     LIGHT_SWITCH_IDS.clear()
     MARKISER_CTRL.markiser.clear()
     STATS.markise.clear()
@@ -2606,6 +2627,9 @@ def on_hm_object(oid, name, fields):
         v = sensor_value(fields)
         if v is not None:
             publish_state(client, sensor_state_topic(oid), str(v))
+        target = _num(fields, 3)
+        if oid in TARGET_SENSORS and fields[0] == THERMOSTAT_TYPE and target is not None:
+            publish_state(client, sensor_target_topic(oid), str(target))
     if oid in REG["thermo_ids"] and len(fields) >= 6:
         publish_state(client, climate_temp_state_topic(oid), fields[3])
         publish_state(client, climate_current_topic(oid), fields[4])

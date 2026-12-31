@@ -2,6 +2,16 @@
 
 From 3.0.0 the changelog is written in English. Older entries are in Norwegian.
 
+## 3.1.7 (2026-12-31)
+
+### Added
+- The built-in device list can show the target temperature of a heating sensor as its own read-only sensor. This
+  only affects the author's installation. Nothing changes for devices added from the web page.
+
+### Fixed
+- Two water temperature sensors in the built-in device list were placed under ventilation. They are now in the
+  technical room (author's installation only).
+
 ## 3.1.6 (2026-12-31)
 
 ### Fixed

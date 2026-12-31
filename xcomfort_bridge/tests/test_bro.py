@@ -428,6 +428,29 @@ class TestRegister(unittest.TestCase):
         self.assertEqual(self.client.last(self.bro.climate_temp_state_topic(oid)), "22.00")
         self.assertEqual(self.client.last(self.bro.climate_current_topic(oid)), "23.50")
 
+    def test_oensket_temperatur_er_egen_sensor(self):
+        """3.1.7: ønsket temperatur vises for seg, uten å kunne styres."""
+        self.bro.on_hm_object(29019, "TH_Teknisk029", ["7", "1", "0", "13.000", "44.200", "0.000"])
+        self.assertEqual(self.client.last("xcomfort/sensor/29019/target"), "13.0")
+        self.assertEqual(self.client.last(self.bro.sensor_state_topic(29019)), "44.2")
+        self.bro.on_hm_object(19921, "TS_Tur", ["10", "1", "0", "47.100"])
+        self.assertIsNone(self.client.last("xcomfort/sensor/19921/target"))
+        self.bro.publish_sensor_discovery(self.client)
+        cfg = json.loads(self.client.last("homeassistant/sensor/xcomfort_29019_target/config"))
+        self.assertEqual(cfg["state_topic"], "xcomfort/sensor/29019/target")
+        self.assertNotIn("command_topic", cfg)
+        self.assertEqual(cfg["device"]["name"], "Teknisk rom")
+        for oid in (29019, 19921):      # vannet hører ikke til ventilasjonen, men unique_id er uendret
+            c = json.loads(self.client.last(f"homeassistant/sensor/xcomfort_{oid}/config"))
+            self.assertEqual(c["device"]["name"], "Teknisk rom")
+            self.assertEqual(c["unique_id"], f"xcomfort_sensor_{oid}")
+
+    def test_oensket_temperatur_bare_paa_innebygd_anlegg(self):
+        self.bro.clear_builtin_devices()
+        self.client.published.clear()
+        self.bro.publish_sensor_discovery(self.client)
+        self.assertEqual(self.client.published, [])
+
     def test_avlesning_av_sensor_som_er_termostat(self):
         """Den jevnlige avlesningen må gi samme tall som lytteren."""
         text = ("RSN 29019 TH_Teknisk029 7 1 0 13.00 44.20 0.00\x02"
@@ -438,6 +461,7 @@ class TestRegister(unittest.TestCase):
         self.assertEqual(self.client.last(topic(29019)), "44.2")
         self.assertEqual(self.client.last(topic(19921)), "47.1")
         self.assertEqual(self.client.last(topic(28861)), "-0.4")
+        self.assertEqual(self.client.last("xcomfort/sensor/29019/target"), "13.0")
 
     def test_responstid_maales(self):
         self.bro.PENDING_CONFIRM[self.smux] = (60, time.time() - 1.5)
