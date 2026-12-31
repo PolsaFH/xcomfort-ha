@@ -646,8 +646,9 @@ SENSORS = [
     ("Ventilasjon", "Drift", 234899, ""),
     ("Ventilasjon", "Tett filter", 231939, ""),
     ("Ventilasjon", "Overoppheting", 232677, ""),
-    # Tilluft/avtrekk-temperatur i selve ventilasjonsanlegget (rene
-    # informasjonssensorer, samme fysiske enhet -- serienr. 2194897).
+    # Vannbåren varme i teknisk rom (IKKE ventilasjonen, selv om sonen her
+    # heter det): turvann og returvann, samme fysiske føler, serienr. 2194897.
+    # Retur er et termostat-objekt (TH_Teknisk029), så broen viser målt verdi.
     ("Ventilasjon", "Retur", 29019, "°C"),
     ("Ventilasjon", "Tur", 19921, "°C"),
     # Markisenes egne "Kjøretid"-innstillinger (sekunder) -- eksponeres som

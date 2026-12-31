@@ -2,6 +2,14 @@
 
 From 3.0.0 the changelog is written in English. Older entries are in Norwegian.
 
+## 3.1.6 (2026-12-31)
+
+### Fixed
+- **A temperature sensor that also controls heating in xComfort showed the target temperature instead of the
+  measured one.** Such a sensor is a thermostat object in the Home Manager and sends three numbers (target,
+  measured, offset). When it is used as a plain sensor, the app now shows the measured temperature. This only
+  affects the built-in device list. Thermostats and sensors added from the web page were already right.
+
 ## 3.1.5 (2026-11-28)
 
 ### Fixed

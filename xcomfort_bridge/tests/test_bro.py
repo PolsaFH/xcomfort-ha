@@ -414,6 +414,31 @@ class TestRegister(unittest.TestCase):
         st = json.loads(self.client.last(self.bro.light_state_topic(self.smux)))
         self.assertEqual(st["state"], "OFF")
 
+    def test_sensor_som_er_termostat_viser_maalt_verdi(self):
+        """3.1.6: Retur (TH_Teknisk029) viste ønsket temperatur (13), ikke målt (44.2)."""
+        topic = self.bro.sensor_state_topic
+        self.bro.on_hm_object(29019, "TH_Teknisk029", ["7", "1", "0", "13.000", "44.200", "0.000"])
+        self.assertEqual(self.client.last(topic(29019)), "44.2")
+        # Vanlige sensorer er uendret
+        self.bro.on_hm_object(19921, "TS_Tur", ["10", "1", "0", "47.100"])
+        self.assertEqual(self.client.last(topic(19921)), "47.1")
+        # Vanlige termostater er uendret: ønsket og målt hver for seg
+        oid = self.xc.THERMOSTATS[0][2]
+        self.bro.on_hm_object(oid, "TH_Test", ["7", "1", "0", "22.00", "23.50", "0.30"])
+        self.assertEqual(self.client.last(self.bro.climate_temp_state_topic(oid)), "22.00")
+        self.assertEqual(self.client.last(self.bro.climate_current_topic(oid)), "23.50")
+
+    def test_avlesning_av_sensor_som_er_termostat(self):
+        """Den jevnlige avlesningen må gi samme tall som lytteren."""
+        text = ("RSN 29019 TH_Teknisk029 7 1 0 13.00 44.20 0.00\x02"
+                "RSN 19921 TS_Tur 10 1 0 47.10\x02RSN 28861 TS_Ute 10 1 0 -0.40\x02")
+        self.bro._batch_d_obj = lambda conn, ids, wait: text
+        self.bro.poll_continuous_sensors(self.client, None)
+        topic = self.bro.sensor_state_topic
+        self.assertEqual(self.client.last(topic(29019)), "44.2")
+        self.assertEqual(self.client.last(topic(19921)), "47.1")
+        self.assertEqual(self.client.last(topic(28861)), "-0.4")
+
     def test_responstid_maales(self):
         self.bro.PENDING_CONFIRM[self.smux] = (60, time.time() - 1.5)
         self.bro.on_hm_object(self.smux, "D_Test", ["21", "1", "60", "0"])

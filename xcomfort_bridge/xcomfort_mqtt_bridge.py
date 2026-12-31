@@ -48,7 +48,7 @@ import usbstick
 import web
 import xcomfort_local_control as xc
 
-BRIDGE_VERSION = "3.1.5"
+BRIDGE_VERSION = "3.1.6"
 
 # ------------------------------------------------------------ innstillinger --
 
@@ -2064,6 +2064,8 @@ def on_message(client, userdata, message):
 
 SWITCH_STATE_RE = re.compile(r"(?:SSN|RSN) (\d+) \S+ \d+ \d+ (-?\d+(?:\.\d+)?)")
 SENSOR_VALUE_RE = re.compile(r"(?:SSN|RSN) (\d+) \S+ \d+ \d+ \d+ (-?\d+(?:\.\d+)?)")
+THERMOSTAT_SENSOR_RE = re.compile(
+    r"(?:SSN|RSN) (\d+) \S+ 7 \d+ \d+ (-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)")
 
 
 def _batch_d_obj(conn, ids, wait):
@@ -2125,7 +2127,10 @@ def poll_binary_sensors(client, conn):
 
 def poll_continuous_sensors(client, conn):
     ids = [s for _, _, s, _ in CONTINUOUS_SENSORS]
-    found = {int(o): float(v) for o, v in SENSOR_VALUE_RE.findall(_batch_d_obj(conn, ids, wait=0.8))}
+    text = _batch_d_obj(conn, ids, wait=0.8)
+    found = {int(o): float(v) for o, v in SENSOR_VALUE_RE.findall(text)}
+    # En sensor som egentlig er en termostat: vis målt, ikke ønsket (se sensor_value)
+    found.update({int(o): float(cur) for o, _set, cur, _off in THERMOSTAT_SENSOR_RE.findall(text)})
     for smux_id in ids:
         if smux_id in found:
             publish_state(client, sensor_state_topic(smux_id), str(found[smux_id]))
@@ -2539,6 +2544,18 @@ def rebuild_registry():
     return ids
 
 
+THERMOSTAT_TYPE = "7"    # objekttypen til TH_ i Home Manager
+
+
+def sensor_value(fields):
+    """Verdien til en sensor. En temperaturføler som styrer varme i xComfort
+    er et termostat-objekt med tre tall: ønsket, målt og forskyvning. En
+    sensor skal vise det MÅLTE tallet, ikke det ønskede."""
+    if fields and fields[0] == THERMOSTAT_TYPE and len(fields) >= 6:
+        return _num(fields, 4)
+    return _num(fields, 3)
+
+
 def _num(fields, idx):
     try:
         return float(fields[idx])
@@ -2586,7 +2603,7 @@ def on_hm_object(oid, name, fields):
             publish_state(client, binary_sensor_state_topic(fkey), "ON" if v > 0 else "OFF")
             note_change("alarm", fkey, v > 0, f"{BINARY_NAMES.get(fkey, fkey)}: {'ACTIVE' if v > 0 else 'normal'}")
     if oid in REG["sensor_ids"]:
-        v = _num(fields, 3)
+        v = sensor_value(fields)
         if v is not None:
             publish_state(client, sensor_state_topic(oid), str(v))
     if oid in REG["thermo_ids"] and len(fields) >= 6:
